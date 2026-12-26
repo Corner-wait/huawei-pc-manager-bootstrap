@@ -50,21 +50,6 @@ pub struct SMBIOSHEADER {
     pub Handle: u16,
 }
 
-#[repr(C)]
-#[derive(Clone, Default)]
-#[allow(non_snake_case)]
-pub struct SystemInfo {
-    pub Header: SMBIOSHEADER,
-    pub Manufacturer: u8,
-    pub ProductName: u8,
-    pub Version: u8,
-    pub SN: u8,
-    pub UUID: [u8; 16],
-    pub WakeUpType: u8,
-    pub SKUNumber: u8,
-    pub Family: u8,
-}
-
 type FnCreateProcessW = unsafe extern "system" fn(
     PCWSTR,
     PWSTR,
@@ -179,10 +164,13 @@ fn replace_smbios_manufacturer(mut smbios_data: Vec<u8>) -> Vec<u8> {
         let mut header_ptr: *mut SMBIOSHEADER = transmute(start_entry_ptr);
         let mut smbios_entry_list: Vec<Vec<u8>> = vec![];
 
-        while (header_ptr as usize) < end_ptr as usize {
+        while (header_ptr as usize) + std::mem::size_of::<SMBIOSHEADER>() <= end_ptr as usize {
+            if (*header_ptr).Length == 0 {
+                break;
+            }
             let mut next_header = (header_ptr as *const u8).offset((*header_ptr).Length.into());
-            while 0 != (*next_header | *(next_header.offset(1)))
-                && (next_header as usize) < end_ptr as usize
+            while (next_header as usize) + 1 < end_ptr as usize
+                && 0 != (*next_header | *(next_header.offset(1)))
             {
                 next_header = next_header.offset(1);
             }
@@ -207,8 +195,9 @@ fn replace_smbios_manufacturer(mut smbios_data: Vec<u8>) -> Vec<u8> {
                     if entry.first() == Some(&1) {
                         let new_sys_entry = construct_own_sys_info(
                             &get_firmware_config().unwrap_or_else(|_| Config::default()),
+                            &entry,
                         );
-                        dump_sys_info(&*(new_sys_entry.as_ptr() as *const SystemInfo));
+                        dump_sys_info(&new_sys_entry);
                         new_sys_entry
                     } else {
                         entry
@@ -219,6 +208,14 @@ fn replace_smbios_manufacturer(mut smbios_data: Vec<u8>) -> Vec<u8> {
                     vec
                 }),
         );
+
+        // Keep RawSMBIOSData.Length in sync with the rebuilt table body; callers
+        // parse structures up to this length and would otherwise read past the
+        // end of the copied data when the custom Type 1 entry changes size.
+        if custom_smbios_data.len() >= 8 {
+            let data_length = (custom_smbios_data.len() - 8) as u32;
+            custom_smbios_data[4..8].copy_from_slice(&data_length.to_le_bytes());
+        }
 
         custom_smbios_data
     }
@@ -256,9 +253,9 @@ fn detour_get_system_firmware_table(
                             from_raw_parts_mut(pfirmwaretablebuffer as *mut u8, buffersize as usize)
                         };
                         let min_size = std::cmp::min(dest.len(), buffer.len());
-                        dest.copy_from_slice(&buffer[0..min_size]);
-                        info!("Copied {} bytes from buffer", min_size);
-                        return min_size as u32;
+                        dest[..min_size].copy_from_slice(&buffer[..min_size]);
+                        info!("Copied {} bytes from buffer (required {})", min_size, buffer.len());
+                        return buffer.len() as u32;
                     }
                     error!("Failed to get custom smbios buffer");
                 }
@@ -285,64 +282,62 @@ fn detour_get_system_firmware_table(
     }
 }
 
-fn dump_sys_info(sys_info: &SystemInfo) {
-    let first_str_ptr = unsafe {
-        (sys_info as *const SystemInfo as *const u8).add(sys_info.Header.Length as usize)
-    };
+fn dump_sys_info(entry_data: &[u8]) {
+    if entry_data.len() < 27 {
+        return;
+    }
+    let first_str_ptr = unsafe { entry_data.as_ptr().add(27) };
     info!(
         "Manufacturer: {}",
-        locate_string(first_str_ptr, sys_info.Manufacturer)
+        locate_string(first_str_ptr, entry_data[4])
             .unwrap_or_else(|| String::from("No Manufacturer"))
     );
     info!(
         "ProductName: {}",
-        locate_string(first_str_ptr, sys_info.ProductName)
+        locate_string(first_str_ptr, entry_data[5])
             .unwrap_or_else(|| String::from("No ProductName"))
     );
     info!(
         "Version: {}",
-        locate_string(first_str_ptr, sys_info.Version)
+        locate_string(first_str_ptr, entry_data[6])
             .unwrap_or_else(|| String::from("No Version"))
     );
     info!(
         "SN: {}",
-        locate_string(first_str_ptr, sys_info.SN).unwrap_or_else(|| String::from("No SN"))
+        locate_string(first_str_ptr, entry_data[7]).unwrap_or_else(|| String::from("No SN"))
     );
 }
 
-fn construct_own_sys_info(config: &Config) -> Vec<u8> {
+fn construct_own_sys_info(config: &Config, original_entry: &[u8]) -> Vec<u8> {
     let sys_info_data = format!(
         "{}\0{}\0{}\0{}\0{}\0\0",
         config.manufacturer, config.product_name, config.version, config.sn, config.sku
     );
 
-    let mut sys_info = SystemInfo::default();
+    // Build the 27-byte SMBIOS Type 1 formatted area explicitly (no Rust struct
+    // tail padding), preserving the original Handle, UUID and WakeUpType and
+    // keeping string indices consistent with the 5-string set below.
+    let mut entry_data = vec![0u8; 27];
+    entry_data[0] = 1; // Type: System Information
+    entry_data[1] = 27; // Formatted length (0x1B)
+    if original_entry.len() >= 4 {
+        entry_data[2] = original_entry[2];
+        entry_data[3] = original_entry[3];
+    }
+    entry_data[4] = 1; // Manufacturer
+    entry_data[5] = 2; // ProductName
+    entry_data[6] = 3; // Version
+    entry_data[7] = 4; // SN
+    if original_entry.len() >= 24 {
+        entry_data[8..24].copy_from_slice(&original_entry[8..24]);
+    }
+    if original_entry.len() >= 25 {
+        entry_data[24] = original_entry[24]; // WakeUpType
+    }
+    entry_data[25] = 5; // SKUNumber (5th string)
+    entry_data[26] = 0; // Family (not present)
 
-    sys_info.Header.Length = std::mem::size_of_val(&sys_info) as u8;
-    sys_info.Header.Type = 1;
-    sys_info.Header.Handle = 1;
-
-    sys_info.Manufacturer = 1;
-    sys_info.ProductName = 2;
-    sys_info.Version = 3;
-    sys_info.SN = 4;
-    sys_info.SKUNumber = 5;
-
-    sys_info.WakeUpType = 0;
-    sys_info.SKUNumber = 0;
-    sys_info.Family = 0;
-    sys_info.UUID = [0; 16];
-
-    let mut entry_data = vec![];
-
-    entry_data.append(&mut unsafe {
-        from_raw_parts(
-            &sys_info as *const SystemInfo as *const u8,
-            std::mem::size_of_val(&sys_info),
-        )
-        .to_vec()
-    });
-    entry_data.append(&mut sys_info_data.as_bytes().to_vec());
+    entry_data.extend_from_slice(sys_info_data.as_bytes());
     entry_data
 }
 
